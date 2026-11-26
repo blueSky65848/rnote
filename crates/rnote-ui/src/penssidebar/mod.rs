@@ -164,5 +164,7 @@ impl RnPensSideBar {
                     };
                 }
             ));
+
+        crate::tablettweaks::setup(appwindow);
     }
 }
