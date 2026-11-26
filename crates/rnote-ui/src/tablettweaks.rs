@@ -7,16 +7,23 @@
 //! - Actions and layout independent keyboard shortcuts to increase / decrease the stroke width
 //!   of the current pen. These can be assigned to the express keys or the touch ring of
 //!   the tablet in the tablet driver.
-//! - Horizontal scrolling with `<Shift>` + vertical scroll. The tablet driver emulates horizontal
-//!   swipes on the touch surface this way, which is the common convention on Windows.
+//! - Actions and shortcuts to select the next / previous stroke width preset of the current pen.
+//! - Smooth scrolling on the canvas for scroll events in wheel steps (e.g. emitted by the
+//!   touch surface of Wacom tablets on Windows), and horizontal scrolling with `<Shift>` +
+//!   vertical scroll, which is the common convention on Windows.
+//! - An input diagnostics window (`<Ctrl><Shift>F12`) that lists the received input events,
+//!   to find out what the tablet driver actually sends.
 
 // Imports
-use crate::{RnAppWindow, RnCanvas, RnCanvasWrapper};
+use crate::{RnAppWindow, RnCanvas, RnCanvasWrapper, RnStrokeWidthPicker};
 use gtk4::{
-    EventControllerLegacy, EventControllerScroll, EventControllerScrollFlags, PickFlags, Popover,
-    PropagationPhase, Widget, gdk, gio, glib, glib::clone, prelude::*, subclass::prelude::*,
+    EventControllerLegacy, Label, PickFlags, Popover, PropagationPhase, ScrolledWindow, Widget,
+    Window, gdk, gio, glib, glib::clone, prelude::*, subclass::prelude::*,
 };
 use rnote_engine::pens::PenStyle;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// Factor by which the stroke width is changed with the stroke width actions.
 const STROKE_WIDTH_FACTOR: f64 = 1.2;
@@ -26,7 +33,8 @@ const STROKE_WIDTH_MIN_STEP: f64 = 0.1;
 pub(crate) fn setup(appwindow: &RnAppWindow) {
     setup_config_popovers(appwindow);
     setup_stroke_width_actions(appwindow);
-    setup_shift_scroll(appwindow);
+    setup_stroke_width_preset_actions(appwindow);
+    setup_scroll_and_diagnostics(appwindow);
 }
 
 fn config_popovers(appwindow: &RnAppWindow) -> [Popover; 4] {
@@ -121,18 +129,23 @@ fn setup_stroke_width_actions(appwindow: &RnAppWindow) {
     }
 }
 
-/// Increases or decreases the stroke width of the current pen (brush, shaper or eraser).
-fn change_current_stroke_width(appwindow: &RnAppWindow, increase: bool) {
-    let Some(canvas) = appwindow.active_tab_canvas() else {
-        return;
-    };
+/// The stroke width picker of the current pen, if it has one (brush, shaper or eraser).
+fn current_stroke_width_picker(appwindow: &RnAppWindow) -> Option<RnStrokeWidthPicker> {
+    let canvas = appwindow.active_tab_canvas()?;
     let penssidebar = appwindow.overlays().penssidebar();
     let pen_style = canvas.engine_ref().current_pen_style_w_override();
-    let stroke_width_picker = match pen_style {
-        PenStyle::Brush => penssidebar.brush_page().stroke_width_picker(),
-        PenStyle::Shaper => penssidebar.shaper_page().stroke_width_picker(),
-        PenStyle::Eraser => penssidebar.eraser_page().stroke_width_picker(),
-        _ => return,
+    match pen_style {
+        PenStyle::Brush => Some(penssidebar.brush_page().stroke_width_picker()),
+        PenStyle::Shaper => Some(penssidebar.shaper_page().stroke_width_picker()),
+        PenStyle::Eraser => Some(penssidebar.eraser_page().stroke_width_picker()),
+        _ => None,
+    }
+}
+
+/// Increases or decreases the stroke width of the current pen (brush, shaper or eraser).
+fn change_current_stroke_width(appwindow: &RnAppWindow, increase: bool) {
+    let Some(stroke_width_picker) = current_stroke_width_picker(appwindow) else {
+        return;
     };
     // Setting the value on the spinbutton clamps it to the valid range,
     // and the change is propagated to the engine through the bound "stroke-width" property.
@@ -146,43 +159,319 @@ fn change_current_stroke_width(appwindow: &RnAppWindow, increase: bool) {
     spinbutton.set_value(new);
 }
 
-fn setup_shift_scroll(appwindow: &RnAppWindow) {
-    let controller = EventControllerScroll::builder()
-        .name("canvas_shift_scroll_controller")
+fn setup_stroke_width_preset_actions(appwindow: &RnAppWindow) {
+    let action_next = gio::SimpleAction::new("stroke-width-preset-next", None);
+    action_next.connect_activate(clone!(
+        #[weak]
+        appwindow,
+        move |_, _| select_stroke_width_preset(&appwindow, true)
+    ));
+    appwindow.add_action(&action_next);
+
+    let action_prev = gio::SimpleAction::new("stroke-width-preset-prev", None);
+    action_prev.connect_activate(clone!(
+        #[weak]
+        appwindow,
+        move |_, _| select_stroke_width_preset(&appwindow, false)
+    ));
+    appwindow.add_action(&action_prev);
+
+    if let Some(app) = appwindow.application() {
+        app.set_accels_for_action("win.stroke-width-preset-next", &["<Ctrl>F10"]);
+        app.set_accels_for_action("win.stroke-width-preset-prev", &["<Ctrl>F9"]);
+    }
+}
+
+/// Selects the next (larger) or previous (smaller) stroke width preset of the current pen.
+///
+/// Stops at the first / last preset. When no preset is active, the next larger / smaller preset
+/// compared to the current stroke width is selected.
+fn select_stroke_width_preset(appwindow: &RnAppWindow, next: bool) {
+    let Some(picker) = current_stroke_width_picker(appwindow) else {
+        return;
+    };
+    let mut setters = [picker.setter_1(), picker.setter_2(), picker.setter_3()];
+    // the presets can be changed by the user, so sort them by their width
+    setters.sort_by(|a, b| a.stroke_width().total_cmp(&b.stroke_width()));
+
+    let target = match setters.iter().position(|s| s.is_active()) {
+        Some(i) if next => setters.get(i + 1),
+        Some(i) => i.checked_sub(1).and_then(|i| setters.get(i)),
+        None => {
+            let current = picker.spinbutton().value();
+            if next {
+                setters.iter().find(|s| s.stroke_width() > current)
+            } else {
+                setters.iter().rev().find(|s| s.stroke_width() < current)
+            }
+        }
+    };
+    if let Some(target) = target {
+        // activating the setter deactivates the others and applies its stroke width
+        target.set_active(true);
+    }
+}
+
+/// Fraction of the remaining smooth scroll distance that is scrolled each frame.
+const SMOOTH_SCROLL_FRACTION_PER_FRAME: f64 = 0.3;
+/// The maximum number of lines kept in the input diagnostics window.
+const DIAGNOSTICS_MAX_LINES: usize = 40;
+
+#[derive(Debug, Default)]
+struct SmoothScrollState {
+    wrapper: RefCell<Option<glib::WeakRef<RnCanvasWrapper>>>,
+    /// The remaining distance to scroll (x, y) in pixels.
+    pending: Cell<(f64, f64)>,
+    ticking: Cell<bool>,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticsState {
+    window: RefCell<Option<Window>>,
+    label: RefCell<Option<Label>>,
+    lines: RefCell<VecDeque<String>>,
+}
+
+impl DiagnosticsState {
+    fn is_active(&self) -> bool {
+        self.window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.is_visible())
+    }
+
+    fn toggle(&self, appwindow: &RnAppWindow) {
+        if self.window.borrow().is_none() {
+            let label = Label::builder()
+                .xalign(0.0)
+                .yalign(0.0)
+                .selectable(true)
+                .margin_start(6)
+                .margin_end(6)
+                .margin_top(6)
+                .margin_bottom(6)
+                .css_classes(["monospace"])
+                .build();
+            let scroller = ScrolledWindow::builder().child(&label).build();
+            let window = Window::builder()
+                .title("Input Diagnostics (Ctrl+Shift+F12)")
+                .transient_for(appwindow)
+                .default_width(720)
+                .default_height(420)
+                .hide_on_close(true)
+                .child(&scroller)
+                .build();
+            self.label.replace(Some(label));
+            self.window.replace(Some(window));
+        }
+        let window = self.window.borrow().clone().unwrap();
+        if window.is_visible() {
+            window.set_visible(false);
+        } else {
+            self.lines.borrow_mut().clear();
+            self.push_line(
+                "Move the pen / swipe on the touch surface over the canvas. Newest events on top."
+                    .to_string(),
+            );
+            window.present();
+        }
+    }
+
+    fn push_line(&self, line: String) {
+        let mut lines = self.lines.borrow_mut();
+        lines.push_front(line);
+        lines.truncate(DIAGNOSTICS_MAX_LINES);
+        if let Some(label) = self.label.borrow().as_ref() {
+            label.set_text(&lines.iter().cloned().collect::<Vec<String>>().join("\n"));
+        }
+    }
+}
+
+fn describe_event(event: &gdk::Event) -> Option<String> {
+    let event_type = event.event_type();
+    if matches!(
+        event_type,
+        gdk::EventType::MotionNotify | gdk::EventType::TouchUpdate
+    ) {
+        return None;
+    }
+    let device = event
+        .device()
+        .map(|d| format!("{} ({:?})", d.name(), d.source()))
+        .unwrap_or_default();
+    let details = if let Some(scroll) = event.downcast_ref::<gdk::ScrollEvent>() {
+        let (dx, dy) = scroll.deltas();
+        format!(
+            "dir={:?} dx={dx:.3} dy={dy:.3} unit={:?} stop={}",
+            scroll.direction(),
+            scroll.unit(),
+            scroll.is_stop()
+        )
+    } else if let Some(key) = event.downcast_ref::<gdk::KeyEvent>() {
+        format!(
+            "key={} keycode={}",
+            key.keyval()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            key.keycode()
+        )
+    } else if let Some(button) = event.downcast_ref::<gdk::ButtonEvent>() {
+        format!("button={}", button.button())
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{:>10} {event_type:?} {details} mods={:?} dev={device}",
+        event.time(),
+        event.modifier_state()
+    ))
+}
+
+/// Converts a scroll event into the scroll distance (x, y) in wheel steps or pixels.
+fn scroll_event_deltas(scroll: &gdk::ScrollEvent) -> (f64, f64) {
+    match scroll.direction() {
+        gdk::ScrollDirection::Up => (0.0, -1.0),
+        gdk::ScrollDirection::Down => (0.0, 1.0),
+        gdk::ScrollDirection::Left => (-1.0, 0.0),
+        gdk::ScrollDirection::Right => (1.0, 0.0),
+        _ => scroll.deltas(),
+    }
+}
+
+/// Handles a scroll event on the canvas. Returns whether it was handled.
+fn handle_canvas_scroll(
+    appwindow: &RnAppWindow,
+    event: &gdk::Event,
+    smooth: &Rc<SmoothScrollState>,
+) -> bool {
+    let Some(scroll) = event.downcast_ref::<gdk::ScrollEvent>() else {
+        return false;
+    };
+    let modifiers = event.modifier_state();
+    if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+        || modifiers.contains(gdk::ModifierType::ALT_MASK)
+    {
+        // zooming etc. is handled by the canvas wrapper
+        return false;
+    }
+    let (mut dx, mut dy) = scroll_event_deltas(scroll);
+    if modifiers.contains(gdk::ModifierType::SHIFT_MASK) && dx == 0.0 {
+        // horizontal scrolling with <shift> + vertical scroll
+        (dx, dy) = (dy, 0.0);
+    } else if scroll.unit() != gdk::ScrollUnit::Wheel {
+        // precise scrolling (e.g. from a touchpad) is already smooth
+        return false;
+    }
+    if dx == 0.0 && dy == 0.0 {
+        return false;
+    }
+    let Some(wrapper) = pick_event_widget(appwindow, event)
+        .and_then(|w| w.ancestor(RnCanvasWrapper::static_type()))
+        .and_downcast::<RnCanvasWrapper>()
+    else {
+        return false;
+    };
+    let scroller = wrapper.scroller();
+    let (hadj, vadj) = (scroller.hadjustment(), scroller.vadjustment());
+    let (dx_px, dy_px) = if scroll.unit() == gdk::ScrollUnit::Wheel {
+        // the same scroll distance per wheel step as GtkScrolledWindow uses
+        (
+            dx * hadj.page_size().powf(2.0 / 3.0),
+            dy * vadj.page_size().powf(2.0 / 3.0),
+        )
+    } else {
+        (dx, dy)
+    };
+
+    let same_wrapper = smooth
+        .wrapper
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .is_some_and(|w| w == wrapper);
+    if !same_wrapper {
+        smooth.wrapper.replace(Some(wrapper.downgrade()));
+        smooth.pending.set((0.0, 0.0));
+    }
+    let (px, py) = smooth.pending.get();
+    smooth.pending.set((px + dx_px, py + dy_px));
+
+    if !smooth.ticking.get() {
+        smooth.ticking.set(true);
+        wrapper.add_tick_callback(clone!(
+            #[strong]
+            smooth,
+            move |wrapper, _| {
+                let scroller = wrapper.scroller();
+                let (hadj, vadj) = (scroller.hadjustment(), scroller.vadjustment());
+                let (px, py) = smooth.pending.get();
+                let step = |pending: f64| {
+                    if pending.abs() < 1.0 {
+                        pending
+                    } else {
+                        pending * SMOOTH_SCROLL_FRACTION_PER_FRAME
+                    }
+                };
+                let (sx, sy) = (step(px), step(py));
+                if sx != 0.0 {
+                    hadj.set_value(hadj.value() + sx);
+                }
+                if sy != 0.0 {
+                    vadj.set_value(vadj.value() + sy);
+                }
+                let remaining = (px - sx, py - sy);
+                smooth.pending.set(remaining);
+                if remaining.0 == 0.0 && remaining.1 == 0.0 {
+                    smooth.ticking.set(false);
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            }
+        ));
+    }
+    true
+}
+
+fn setup_scroll_and_diagnostics(appwindow: &RnAppWindow) {
+    let smooth = Rc::new(SmoothScrollState::default());
+    let diagnostics = Rc::new(DiagnosticsState::default());
+
+    let action_diagnostics = gio::SimpleAction::new("input-diagnostics", None);
+    action_diagnostics.connect_activate(clone!(
+        #[weak]
+        appwindow,
+        #[strong]
+        diagnostics,
+        move |_, _| diagnostics.toggle(&appwindow)
+    ));
+    appwindow.add_action(&action_diagnostics);
+    if let Some(app) = appwindow.application() {
+        app.set_accels_for_action("win.input-diagnostics", &["<Ctrl><Shift>F12"]);
+    }
+
+    let controller = EventControllerLegacy::builder()
+        .name("canvas_smooth_scroll_controller")
         .propagation_phase(PropagationPhase::Capture)
-        .flags(EventControllerScrollFlags::VERTICAL)
         .build();
-    controller.connect_scroll(clone!(
+    controller.connect_event(clone!(
         #[weak]
         appwindow,
         #[upgrade_or]
         glib::Propagation::Proceed,
-        move |controller, _, dy| {
-            let modifiers = controller.current_event_state();
-            if !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
-                || modifiers.contains(gdk::ModifierType::CONTROL_MASK)
-                || dy == 0.0
+        move |_, event| {
+            if diagnostics.is_active()
+                && let Some(line) = describe_event(event)
             {
-                return glib::Propagation::Proceed;
+                diagnostics.push_line(line);
             }
-            let Some(event) = controller.current_event() else {
-                return glib::Propagation::Proceed;
-            };
-            let Some(canvaswrapper) = pick_event_widget(&appwindow, &event)
-                .and_then(|w| w.ancestor(RnCanvasWrapper::static_type()))
-                .and_downcast::<RnCanvasWrapper>()
-            else {
-                return glib::Propagation::Proceed;
-            };
-            let hadjustment = canvaswrapper.scroller().hadjustment();
-            let delta = if controller.unit() == gdk::ScrollUnit::Wheel {
-                // the same scroll distance per wheel step as GtkScrolledWindow uses
-                dy * hadjustment.page_size().powf(2.0 / 3.0)
-            } else {
-                dy
-            };
-            hadjustment.set_value(hadjustment.value() + delta);
-            glib::Propagation::Stop
+            if event.event_type() == gdk::EventType::Scroll
+                && handle_canvas_scroll(&appwindow, event, &smooth)
+            {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
         }
     ));
     appwindow.add_controller(controller);
