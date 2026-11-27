@@ -109,6 +109,18 @@
       <default>24.0</default>
       <summary>the third eraser palette width</summary>
     </key>
+    <key name="brush-width-extra" type="ad">
+      <default>[]</default>
+      <summary>additional brush stroke width presets</summary>
+    </key>
+    <key name="shaper-width-extra" type="ad">
+      <default>[]</default>
+      <summary>additional shaper stroke width presets</summary>
+    </key>
+    <key name="eraser-width-extra" type="ad">
+      <default>[]</default>
+      <summary>additional eraser stroke width presets</summary>
+    </key>
     <key name="selected-workspace-index" type="u">
       <default>0</default>
       <summary>the selected workspace index</summary>

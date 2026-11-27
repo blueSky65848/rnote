@@ -11,14 +11,18 @@
 //! - Smooth scrolling on the canvas for scroll events in wheel steps (e.g. emitted by the
 //!   touch surface of Wacom tablets on Windows), and horizontal scrolling with `<Shift>` +
 //!   vertical scroll, which is the common convention on Windows.
-//! - An input diagnostics window (`<Ctrl><Shift>F12`) that lists the received input events,
-//!   to find out what the tablet driver actually sends.
+//! - An input diagnostics window (`<Ctrl><Shift>F6` or in the app menu) that lists the received
+//!   input events, to find out what the tablet driver actually sends.
+//! - Additional stroke width presets, which can be added with a button below the presets and
+//!   removed with a right click. They are included when switching between presets.
 
 // Imports
+use crate::strokewidthpicker::RnStrokeWidthSetter;
 use crate::{RnAppWindow, RnCanvas, RnCanvasWrapper, RnStrokeWidthPicker};
 use gtk4::{
-    EventControllerLegacy, Label, PickFlags, Popover, PropagationPhase, ScrolledWindow, Widget,
-    Window, gdk, gio, glib, glib::clone, prelude::*, subclass::prelude::*,
+    Button, EventControllerLegacy, GestureClick, GestureLongPress, Label, PickFlags, Popover,
+    PropagationPhase, ScrolledWindow, Widget, Window, gdk, gio, glib, glib::clone, prelude::*,
+    subclass::prelude::*,
 };
 use rnote_engine::pens::PenStyle;
 use std::cell::{Cell, RefCell};
@@ -34,6 +38,7 @@ pub(crate) fn setup(appwindow: &RnAppWindow) {
     setup_config_popovers(appwindow);
     setup_stroke_width_actions(appwindow);
     setup_stroke_width_preset_actions(appwindow);
+    setup_extra_stroke_width_presets(appwindow);
     setup_scroll_and_diagnostics(appwindow);
 }
 
@@ -190,7 +195,8 @@ fn select_stroke_width_preset(appwindow: &RnAppWindow, next: bool) {
     let Some(picker) = current_stroke_width_picker(appwindow) else {
         return;
     };
-    let mut setters = [picker.setter_1(), picker.setter_2(), picker.setter_3()];
+    // includes the additional presets
+    let mut setters = all_setters(&picker);
     // the presets can be changed by the user, so sort them by their width
     setters.sort_by(|a, b| a.stroke_width().total_cmp(&b.stroke_width()));
 
@@ -254,7 +260,7 @@ impl DiagnosticsState {
                 .build();
             let scroller = ScrolledWindow::builder().child(&label).build();
             let window = Window::builder()
-                .title("Input Diagnostics (Ctrl+Shift+F12)")
+                .title("Input Diagnostics (Ctrl+Shift+F6)")
                 .transient_for(appwindow)
                 .default_width(720)
                 .default_height(420)
@@ -448,7 +454,8 @@ fn setup_scroll_and_diagnostics(appwindow: &RnAppWindow) {
     ));
     appwindow.add_action(&action_diagnostics);
     if let Some(app) = appwindow.application() {
-        app.set_accels_for_action("win.input-diagnostics", &["<Ctrl><Shift>F12"]);
+        // F12 is avoided, because Windows reserves it for debuggers
+        app.set_accels_for_action("win.input-diagnostics", &["<Ctrl><Shift>F6"]);
     }
 
     let controller = EventControllerLegacy::builder()
@@ -475,4 +482,213 @@ fn setup_scroll_and_diagnostics(appwindow: &RnAppWindow) {
         }
     ));
     appwindow.add_controller(controller);
+}
+
+/// All stroke width preset setters of the picker, including the additional ones.
+fn all_setters(picker: &RnStrokeWidthPicker) -> Vec<RnStrokeWidthSetter> {
+    let setter_box = picker.imp().setter_box.get();
+    let mut setters = Vec::new();
+    let mut child = setter_box.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if let Ok(setter) = c.downcast::<RnStrokeWidthSetter>() {
+            setters.push(setter);
+        }
+    }
+    setters
+}
+
+fn setup_extra_stroke_width_presets(appwindow: &RnAppWindow) {
+    let penssidebar = appwindow.overlays().penssidebar();
+    let settings = appwindow.app().app_settings();
+    for (key, picker) in [
+        (
+            "brush-width-extra",
+            penssidebar.brush_page().stroke_width_picker(),
+        ),
+        (
+            "shaper-width-extra",
+            penssidebar.shaper_page().stroke_width_picker(),
+        ),
+        (
+            "eraser-width-extra",
+            penssidebar.eraser_page().stroke_width_picker(),
+        ),
+    ] {
+        ExtraPresets::setup(picker, settings.clone(), key);
+    }
+}
+
+/// Additional stroke width presets of a stroke width picker.
+#[derive(Debug)]
+struct ExtraPresets {
+    picker: RnStrokeWidthPicker,
+    add_button: Button,
+    setters: RefCell<Vec<RnStrokeWidthSetter>>,
+    settings: Option<gio::Settings>,
+    key: &'static str,
+}
+
+impl ExtraPresets {
+    fn setup(picker: RnStrokeWidthPicker, settings: Option<gio::Settings>, key: &'static str) {
+        // don't fail when the settings schema is outdated
+        let settings = settings.filter(|s| {
+            s.settings_schema()
+                .is_some_and(|schema| schema.has_key(key))
+        });
+        let add_button = Button::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("Add the current stroke width as preset")
+            .css_classes(["flat"])
+            .build();
+        picker.imp().setter_box.append(&add_button);
+
+        let extra = Rc::new(Self {
+            picker,
+            add_button,
+            setters: RefCell::new(Vec::new()),
+            settings,
+            key,
+        });
+
+        extra.add_button.connect_clicked(clone!(
+            #[strong]
+            extra,
+            move |_| {
+                let width = extra.picker.spinbutton().value();
+                let setter = extra.add_setter(width);
+                extra.save();
+                setter.set_active(true);
+            }
+        ));
+
+        // activating one of the regular presets deselects the additional ones
+        for setter in [
+            extra.picker.setter_1(),
+            extra.picker.setter_2(),
+            extra.picker.setter_3(),
+        ] {
+            setter.connect_active_notify(clone!(
+                #[strong]
+                extra,
+                move |setter| {
+                    if setter.is_active() {
+                        for s in extra.setters.borrow().iter() {
+                            s.set_active(false);
+                        }
+                    }
+                }
+            ));
+        }
+
+        // changing the stroke width changes the active additional preset
+        extra.picker.spinbutton().connect_value_changed(clone!(
+            #[strong]
+            extra,
+            move |spinbutton| {
+                let active = extra
+                    .setters
+                    .borrow()
+                    .iter()
+                    .find(|s| s.is_active())
+                    .cloned();
+                if let Some(active) = active {
+                    active.set_stroke_width(spinbutton.value());
+                    extra.save();
+                }
+            }
+        ));
+
+        let widths = extra
+            .settings
+            .as_ref()
+            .map(|s| s.get::<Vec<f64>>(key))
+            .unwrap_or_default();
+        for width in widths {
+            extra.add_setter(width);
+        }
+    }
+
+    fn add_setter(self: &Rc<Self>, stroke_width: f64) -> RnStrokeWidthSetter {
+        let setter = RnStrokeWidthSetter::new();
+        setter.set_halign(gtk4::Align::Fill);
+        setter.add_css_class("flat");
+        setter.set_tooltip_text(Some("Right click or long press to remove"));
+        setter.set_stroke_width(stroke_width);
+        self.picker
+            .bind_property("preview-style", &setter.preview(), "preview-style")
+            .sync_create()
+            .build();
+        setter.insert_before(&self.picker.imp().setter_box.get(), Some(&self.add_button));
+
+        setter.connect_active_notify(clone!(
+            #[strong(rename_to = extra)]
+            self,
+            move |setter| {
+                if !setter.is_active() {
+                    return;
+                }
+                extra.picker.deselect_setters();
+                for s in extra.setters.borrow().iter() {
+                    if s != setter {
+                        s.set_active(false);
+                    }
+                }
+                // Must come after setting the other toggles inactive
+                extra.picker.set_stroke_width(setter.stroke_width());
+            }
+        ));
+
+        // remove with a right click (the side button of the pen) or a long press
+        let right_click = GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        right_click.connect_pressed(clone!(
+            #[strong(rename_to = extra)]
+            self,
+            #[weak]
+            setter,
+            move |gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                extra.remove_setter(&setter);
+            }
+        ));
+        setter.add_controller(right_click);
+        let long_press = GestureLongPress::builder().touch_only(true).build();
+        long_press.connect_pressed(clone!(
+            #[strong(rename_to = extra)]
+            self,
+            #[weak]
+            setter,
+            move |gesture, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                extra.remove_setter(&setter);
+            }
+        ));
+        setter.add_controller(long_press);
+
+        self.setters.borrow_mut().push(setter.clone());
+        setter
+    }
+
+    fn remove_setter(&self, setter: &RnStrokeWidthSetter) {
+        self.setters.borrow_mut().retain(|s| s != setter);
+        setter.unparent();
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(settings) = self.settings.as_ref() else {
+            return;
+        };
+        let widths = self
+            .setters
+            .borrow()
+            .iter()
+            .map(|s| s.stroke_width())
+            .collect::<Vec<f64>>();
+        if let Err(e) = settings.set(self.key, widths) {
+            tracing::error!("Saving additional stroke width presets failed, Err: {e:?}");
+        }
+    }
 }

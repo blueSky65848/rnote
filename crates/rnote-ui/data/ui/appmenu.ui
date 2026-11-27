@@ -135,6 +135,10 @@
             <attribute name="action">win.keyboard-shortcuts</attribute>
           </item>
           <item>
+            <attribute name="label" translatable="yes">_Input Diagnostics</attribute>
+            <attribute name="action">win.input-diagnostics</attribute>
+          </item>
+          <item>
             <attribute name="label" translatable="yes">_Donate 💝</attribute>
             <attribute name="action">win.donate</attribute>
           </item>
