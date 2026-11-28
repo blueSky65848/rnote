@@ -15,6 +15,9 @@
 //!   input events, to find out what the tablet driver actually sends.
 //! - Additional stroke width presets, which can be added with a button below the presets and
 //!   removed with a right click. They are included when switching between presets.
+//!   All presets are displayed sorted by their stroke width.
+//! - Panning horizontally with the back / forward mouse buttons on the canvas, which the touch
+//!   surface of Wacom tablets on Windows emits for horizontal swipes.
 
 // Imports
 use crate::strokewidthpicker::RnStrokeWidthSetter;
@@ -197,7 +200,7 @@ fn select_stroke_width_preset(appwindow: &RnAppWindow, next: bool) {
     };
     // includes the additional presets
     let mut setters = all_setters(&picker);
-    // the presets can be changed by the user, so sort them by their width
+    // the presets are displayed sorted by their width, but make sure the order is right
     setters.sort_by(|a, b| a.stroke_width().total_cmp(&b.stroke_width()));
 
     let target = match setters.iter().position(|s| s.is_active()) {
@@ -390,12 +393,23 @@ fn handle_canvas_scroll(
         (dx, dy)
     };
 
+    smooth_scroll_by(&wrapper, dx_px, dy_px, smooth);
+    true
+}
+
+/// Scrolls the canvas of the wrapper smoothly (animated over a few frames) by the given distance.
+fn smooth_scroll_by(
+    wrapper: &RnCanvasWrapper,
+    dx_px: f64,
+    dy_px: f64,
+    smooth: &Rc<SmoothScrollState>,
+) {
     let same_wrapper = smooth
         .wrapper
         .borrow()
         .as_ref()
         .and_then(|w| w.upgrade())
-        .is_some_and(|w| w == wrapper);
+        .is_some_and(|w| &w == wrapper);
     if !same_wrapper {
         smooth.wrapper.replace(Some(wrapper.downgrade()));
         smooth.pending.set((0.0, 0.0));
@@ -437,6 +451,44 @@ fn handle_canvas_scroll(
             }
         ));
     }
+}
+
+/// The horizontal pan distance for a back / forward button press, relative to the visible width.
+const NAVIGATION_BUTTON_PAN_FRACTION: f64 = 0.4;
+
+/// Handles presses of the back / forward mouse buttons on the canvas by panning horizontally.
+///
+/// The touch surface of Wacom tablets on Windows emits them for horizontal swipes,
+/// instead of horizontal scroll events. Returns whether the event was handled.
+fn handle_canvas_navigation_button(
+    appwindow: &RnAppWindow,
+    event: &gdk::Event,
+    smooth: &Rc<SmoothScrollState>,
+) -> bool {
+    let Some(button) = event.downcast_ref::<gdk::ButtonEvent>() else {
+        return false;
+    };
+    // On Windows the back / forward buttons are reported as 4 / 5, elsewhere as 8 / 9.
+    let direction = match button.button() {
+        4 if cfg!(target_os = "windows") => -1.0,
+        5 if cfg!(target_os = "windows") => 1.0,
+        8 => -1.0,
+        9 => 1.0,
+        _ => return false,
+    };
+    let Some(wrapper) = pick_event_widget(appwindow, event)
+        .and_then(|w| w.ancestor(RnCanvasWrapper::static_type()))
+        .and_downcast::<RnCanvasWrapper>()
+    else {
+        return false;
+    };
+    let page_size = wrapper.scroller().hadjustment().page_size();
+    smooth_scroll_by(
+        &wrapper,
+        direction * page_size * NAVIGATION_BUTTON_PAN_FRACTION,
+        0.0,
+        smooth,
+    );
     true
 }
 
@@ -473,9 +525,14 @@ fn setup_scroll_and_diagnostics(appwindow: &RnAppWindow) {
             {
                 diagnostics.push_line(line);
             }
-            if event.event_type() == gdk::EventType::Scroll
-                && handle_canvas_scroll(&appwindow, event, &smooth)
-            {
+            let handled = match event.event_type() {
+                gdk::EventType::Scroll => handle_canvas_scroll(&appwindow, event, &smooth),
+                gdk::EventType::ButtonPress => {
+                    handle_canvas_navigation_button(&appwindow, event, &smooth)
+                }
+                _ => false,
+            };
+            if handled {
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -527,6 +584,7 @@ struct ExtraPresets {
     setters: RefCell<Vec<RnStrokeWidthSetter>>,
     settings: Option<gio::Settings>,
     key: &'static str,
+    sort_queued: Cell<bool>,
 }
 
 impl ExtraPresets {
@@ -549,6 +607,7 @@ impl ExtraPresets {
             setters: RefCell::new(Vec::new()),
             settings,
             key,
+            sort_queued: Cell::new(false),
         });
 
         extra.add_button.connect_clicked(clone!(
@@ -598,6 +657,22 @@ impl ExtraPresets {
                 }
             }
         ));
+
+        // keep all presets sorted by their stroke width
+        for setter in [
+            extra.picker.setter_1(),
+            extra.picker.setter_2(),
+            extra.picker.setter_3(),
+        ] {
+            setter.connect_notify_local(
+                Some("stroke-width"),
+                clone!(
+                    #[strong]
+                    extra,
+                    move |_, _| extra.queue_sort()
+                ),
+            );
+        }
 
         let widths = extra
             .settings
@@ -667,8 +742,39 @@ impl ExtraPresets {
         ));
         setter.add_controller(long_press);
 
+        setter.connect_notify_local(
+            Some("stroke-width"),
+            clone!(
+                #[strong(rename_to = extra)]
+                self,
+                move |_, _| extra.queue_sort()
+            ),
+        );
+
         self.setters.borrow_mut().push(setter.clone());
+        self.queue_sort();
         setter
+    }
+
+    /// Sorts all presets (the regular and the additional ones) by their stroke width,
+    /// so that they are displayed in a sensible order.
+    fn queue_sort(self: &Rc<Self>) {
+        if self.sort_queued.replace(true) {
+            return;
+        }
+        glib::idle_add_local_once(clone!(
+            #[strong(rename_to = extra)]
+            self,
+            move || {
+                extra.sort_queued.set(false);
+                let setter_box = extra.picker.imp().setter_box.get();
+                let mut setters = all_setters(&extra.picker);
+                setters.sort_by(|a, b| a.stroke_width().total_cmp(&b.stroke_width()));
+                for setter in setters {
+                    setter.insert_before(&setter_box, Some(&extra.add_button));
+                }
+            }
+        ));
     }
 
     fn remove_setter(&self, setter: &RnStrokeWidthSetter) {
